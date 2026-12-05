@@ -32,6 +32,8 @@ function keep(rows, cat) {
   return a;
 }
 
+async function bad(r) { return new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 150)); }
+
 async function save(env, rows, cat) {
   rows = keep(rows, cat);
   const now = Date.now(), st = [];
@@ -41,28 +43,30 @@ async function save(env, rows, cat) {
     st.push(env.DB.prepare('INSERT INTO hist(id,price,ts) VALUES(?,?,?)').bind(x.id, x.price, now));
   }
   for (let i = 0; i < st.length; i += 100) await env.DB.batch(st.slice(i, i + 100));
+  return rows.length;
 }
 
 async function bestbuy(env, term) {
   const f = '(' + term.split(' ').map(w => 'search=' + w).join('&') + ')';
   const r = await fetch('https://api.bestbuy.com/v1/products' + f + '?apiKey=' + env.BESTBUY_KEY + '&format=json&show=sku,name,salePrice,regularPrice,url,image&pageSize=60&sort=bestSellingRank.asc');
-  if (!r.ok) return [];
+  if (!r.ok) throw await bad(r);
   return ((await r.json()).products || []).filter(x => x.salePrice != null).map(x => ({ id: 'bb:' + x.sku, store: 'Best Buy', name: x.name, price: x.salePrice, reg: x.regularPrice, url: x.url, img: x.image }));
 }
 
 async function ebayToken(env) {
   const r = await fetch('https://api.ebay.com/identity/v1/oauth2/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: 'Basic ' + btoa(env.EBAY_ID + ':' + env.EBAY_SECRET) }, body: 'grant_type=client_credentials&scope=' + encodeURIComponent('https://api.ebay.com/oauth/api_scope') });
-  return r.ok ? (await r.json()).access_token : null;
+  if (!r.ok) throw await bad(r);
+  return (await r.json()).access_token;
 }
 async function ebay(token, term) {
   const r = await fetch('https://api.ebay.com/buy/browse/v1/item_summary/search?q=' + encodeURIComponent(term) + '&category_ids=175673&limit=50&filter=' + encodeURIComponent('conditionIds:{1000},buyingOptions:{FIXED_PRICE}'), { headers: { Authorization: 'Bearer ' + token, 'X-EBAY-C-MARKETPLACE-ID': 'EBAY_US' } });
-  if (!r.ok) return [];
+  if (!r.ok) throw await bad(r);
   return ((await r.json()).itemSummaries || []).filter(x => x.price && x.price.currency === 'USD').map(x => ({ id: 'eb:' + x.itemId, store: 'eBay', name: x.title, price: parseFloat(x.price.value), url: x.itemWebUrl, img: x.image && x.image.imageUrl }));
 }
 
 async function shopping(env, term) {
   const r = await fetch('https://google.serper.dev/shopping', { method: 'POST', headers: { 'X-API-KEY': env.SERPER_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ q: term, gl: 'us', num: 40 }) });
-  if (!r.ok) return [];
+  if (!r.ok) throw await bad(r);
   const out = [];
   for (const x of (await r.json()).shopping || []) {
     const s = STORES.find(s => s[1].test(x.source || ''));
@@ -83,16 +87,29 @@ async function snapshot(env) {
 
 async function run(env, src) {
   await init(env);
-  const all = !src;
-  if ((all || src === 'bb') && env.BESTBUY_KEY)
-    for (const [c, t] of Object.entries(CATS)) { try { await save(env, await bestbuy(env, t), c); } catch (e) {} }
-  if ((all || src === 'eb') && env.EBAY_ID && env.EBAY_SECRET) {
-    const tk = await ebayToken(env);
-    if (tk) for (const [c, t] of Object.entries(CATS)) { try { await save(env, await ebay(tk, t), c); } catch (e) {} }
+  const all = !src, log = [];
+  const go = async (tag, c, fn) => {
+    try { const rows = await fn(); const n = await save(env, rows, c); log.push(tag + ' ' + c + ': ' + rows.length + ' found, ' + n + ' kept'); }
+    catch (e) { log.push(tag + ' ' + c + ': ERROR ' + e.message); }
+  };
+  if (all || src === 'bb') {
+    if (!env.BESTBUY_KEY) log.push('bb: BESTBUY_KEY secret is missing');
+    else for (const [c, t] of Object.entries(CATS)) await go('bb', c, () => bestbuy(env, t));
   }
-  if ((all || src === 'sp') && env.SERPER_KEY)
-    for (const [c, t] of Object.entries(SHOP_Q)) { try { await save(env, await shopping(env, t), c); } catch (e) {} }
-  await snapshot(env);
+  if (all || src === 'eb') {
+    if (!env.EBAY_ID || !env.EBAY_SECRET) log.push('eb: EBAY_ID or EBAY_SECRET secret is missing');
+    else {
+      let tk = null;
+      try { tk = await ebayToken(env); } catch (e) { log.push('eb: token ERROR ' + e.message); }
+      if (tk) for (const [c, t] of Object.entries(CATS)) await go('eb', c, () => ebay(tk, t));
+    }
+  }
+  if (all || src === 'sp') {
+    if (!env.SERPER_KEY) log.push('sp: SERPER_KEY secret is missing');
+    else for (const [c, t] of Object.entries(SHOP_Q)) await go('sp', c, () => shopping(env, t));
+  }
+  try { await snapshot(env); } catch (e) { log.push('snapshot ERROR ' + e.message); }
+  return log;
 }
 
 const json = (o) => new Response(JSON.stringify(o), { headers: { 'content-type': 'application/json', 'cache-control': 'public,max-age=60' } });
@@ -125,7 +142,9 @@ export default {
     if (u.pathname === '/api/trend') return json((await env.DB.prepare("SELECT day,mean FROM snap WHERE cat=? AND store='ALL' ORDER BY day DESC LIMIT 90").bind(sp.get('cat') || '').all()).results.reverse());
     if (u.pathname === '/api/history') return json((await env.DB.prepare('SELECT price,ts FROM hist WHERE id=? ORDER BY ts').bind(sp.get('id') || '').all()).results);
     if (u.pathname === '/api/refresh') {
-      if (!env.ADMIN_KEY || sp.get('k') !== env.ADMIN_KEY) return new Response('no', { status: 403 });
+      if (!env.ADMIN_KEY) return new Response('ADMIN_KEY secret is not set on this Worker', { status: 403 });
+      if ((sp.get('k') || '').trim() !== String(env.ADMIN_KEY).trim()) return new Response('key does not match ADMIN_KEY', { status: 403 });
+      if (sp.get('wait')) return new Response((await run(env, sp.get('src'))).join('\n'), { headers: { 'content-type': 'text/plain' } });
       ctx.waitUntil(run(env, sp.get('src')));
       return new Response('refresh started: ' + (sp.get('src') || 'all'));
     }
