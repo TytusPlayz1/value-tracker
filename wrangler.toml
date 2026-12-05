@@ -1,0 +1,11 @@
+name = "pc-parts-tracker"
+main = "index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pc-parts-tracker"
+database_id = "614c9962-de7b-4be2-afbc-43f95c80f7ff"
+
+[triggers]
+crons = ["0 */6 * * *", "20 */6 * * *", "40 4 * * *"]
