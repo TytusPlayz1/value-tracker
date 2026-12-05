@@ -16,6 +16,7 @@ async function init(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,store TEXT,cat TEXT,name TEXT,price REAL,reg REAL,url TEXT,img TEXT,ts INTEGER)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS hist(id TEXT,price REAL,ts INTEGER)'),
     env.DB.prepare('CREATE INDEX IF NOT EXISTS hist_id ON hist(id,ts)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS snap(day TEXT,cat TEXT,store TEXT,mean REAL,n INTEGER,PRIMARY KEY(day,cat,store))')
   ]);
   ready = true;
@@ -88,6 +89,7 @@ async function snapshot(env) {
 async function run(env, src) {
   await init(env);
   const all = !src, log = [];
+  await env.DB.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('started',?)").bind(String(Date.now())).run();
   const go = async (tag, c, fn) => {
     try { const rows = await fn(); const n = await save(env, rows, c); log.push(tag + ' ' + c + ': ' + rows.length + ' found, ' + n + ' kept'); }
     catch (e) { log.push(tag + ' ' + c + ': ERROR ' + e.message); }
@@ -109,7 +111,14 @@ async function run(env, src) {
     else for (const [c, t] of Object.entries(SHOP_Q)) await go('sp', c, () => shopping(env, t));
   }
   try { await snapshot(env); } catch (e) { log.push('snapshot ERROR ' + e.message); }
+  await env.DB.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('last',?)").bind(JSON.stringify({ t: Date.now(), log: log.map(x => x.replace(/\s+/g, ' ').slice(0, 200)) })).run();
   return log;
+}
+
+async function bootstrap(env) {
+  const r = await env.DB.prepare("SELECT v FROM meta WHERE k='started'").first();
+  if (r && Date.now() - Number(r.v) < 10 * 60 * 1000) return;
+  await run(env, null);
 }
 
 const json = (o) => new Response(JSON.stringify(o), { headers: { 'content-type': 'application/json', 'cache-control': 'public,max-age=60' } });
@@ -136,8 +145,13 @@ export default {
       const o = {};
       a.results.forEach(x => o[x.cat] = { mean: x.mean, n: x.n, stores: {}, storeAvg: 0 });
       s.results.forEach(x => { if (o[x.cat]) o[x.cat].stores[x.store] = { mean: x.mean, n: x.n }; });
+      if (!Object.keys(o).length) ctx.waitUntil(bootstrap(env));
       for (const c in o) { const v = Object.values(o[c].stores); o[c].storeAvg = v.reduce((t, y) => t + y.mean, 0) / (v.length || 1); }
       return json(o);
+    }
+    if (u.pathname === '/api/status') {
+      const l = await env.DB.prepare("SELECT v FROM meta WHERE k='last'").first();
+      return new Response(JSON.stringify({ keys: { bb: !!env.BESTBUY_KEY, eb: !!(env.EBAY_ID && env.EBAY_SECRET), sp: !!env.SERPER_KEY }, last: l ? JSON.parse(l.v) : null }), { headers: { 'content-type': 'application/json' } });
     }
     if (u.pathname === '/api/trend') return json((await env.DB.prepare("SELECT day,mean FROM snap WHERE cat=? AND store='ALL' ORDER BY day DESC LIMIT 90").bind(sp.get('cat') || '').all()).results.reverse());
     if (u.pathname === '/api/history') return json((await env.DB.prepare('SELECT price,ts FROM hist WHERE id=? ORDER BY ts').bind(sp.get('id') || '').all()).results);
@@ -205,8 +219,9 @@ function drawOv(){ov.innerHTML='';
  ks.forEach(function(k){var v=d.stores[k],df=(v.mean-d.mean)/d.mean*100;h+='<tr><td>'+esc(k)+'</td><td>'+money(v.mean)+'</td><td class="m">'+v.n+' items</td><td class="'+(df<0?'dn':'up')+'">'+(df<0?'&#9660;':'&#9650;')+' '+Math.abs(df).toFixed(1)+'% vs market</td></tr>'});
  ov.innerHTML=h+'</table><div id="tr"></div></div>';
  fetch('/api/trend?cat='+cat).then(function(r){return r.json()}).then(function(a){document.getElementById('tr').innerHTML=spark(a.map(function(x){return x.mean}))})}
+function status(){fetch('/api/status').then(function(r){return r.json()}).then(function(d){var k=d.keys,h='<div class="panel" style="grid-column:1/-1"><b>No prices yet.</b> A first price check starts by itself when this page is empty.<table>';[['Best Buy','bb'],['eBay','eb'],['Google Shopping (Amazon, Newegg, Micro Center...)','sp']].forEach(function(x){h+='<tr><td>'+x[0]+'</td><td class="'+(k[x[1]]?'dn':'up')+'">'+(k[x[1]]?'key found':'key missing')+'</td></tr>'});h+='</table>';if(d.last){h+='<p class="m">Last check: '+esc(new Date(d.last.t).toLocaleString())+'</p><pre style="white-space:pre-wrap;font-size:12px;color:#8b95a5">'+esc(d.last.log.slice(0,10).join('\\n'))+'</pre>'}else h+='<p class="m">The first check is starting. Reload in a minute.</p>';g.innerHTML=h+'</div>'}).catch(function(){})}
 function load(){fetch('/api/items?cat='+cat+'&store='+encodeURIComponent(sel.value)+'&sort='+s.value+'&q='+encodeURIComponent(q.value)).then(function(r){return r.json()}).then(function(a){
- g.innerHTML=a.length?'':'<p class="m">No parts yet. The first price check may still be running.</p>';
+ g.innerHTML='';if(!a.length)status();
  a.forEach(function(p){var c=document.createElement('div');c.className='card';var d='';
   if(p.prev&&p.prev!==p.price){var pc=Math.abs((p.price-p.prev)/p.prev*100).toFixed(1);d=p.price<p.prev?'<span class="dn">&#9660; '+pc+'%</span>':'<span class="up">&#9650; '+pc+'%</span>'}
   c.innerHTML='<img loading="lazy" src="'+safe(p.img)+'" alt=""><div class="st">'+esc(p.store)+' &middot; '+esc(p.cat)+'</div><div class="n">'+esc(p.name)+'</div><div><span class="p">'+money(p.price)+'</span>'+(p.reg>p.price?'<span class="reg">'+money(p.reg)+'</span>':'')+' '+d+'</div>';
